@@ -1,0 +1,112 @@
+<?php
+
+namespace Database\Seeders;
+
+use App\Constants\Constants;
+use App\Models\AdminGroup;
+use App\Models\ApprovalRule;
+use App\Models\Department;
+use Illuminate\Support\Facades\DB;
+use App\Models\User;
+use Illuminate\Database\Seeder;
+
+class ApprovalWorkflowSeeder extends Seeder
+{
+    public function run(): void
+    {
+        DB::transaction(function () {
+            // 1. إضافة الصلاحيات
+            $this->addPermissions();
+
+            // 2. الأقسام الافتراضية
+            $departments = $this->createDepartments();
+
+            // 3. قواعد الموافقات (Progressive: 4 مستويات)
+            $this->createRules($departments);
+
+            // 4. ربط السوبر أدمن بكل الأقسام
+            $this->linkSuperAdmin($departments);
+        });
+    }
+
+    private function addPermissions(): void
+    {
+        $permissions = [
+            ['title' => 'view_departments', 'description_ar' => 'عرض الأقسام', 'description_en' => 'View departments', 'is_parent' => true, 'is_active' => true],
+            ['title' => 'manage_departments', 'description_ar' => 'إدارة الأقسام', 'description_en' => 'Manage departments', 'is_parent' => true, 'is_active' => true],
+            ['title' => 'view_approval_rules', 'description_ar' => 'عرض قواعد الموافقات', 'description_en' => 'View approval rules', 'is_parent' => true, 'is_active' => true],
+            ['title' => 'manage_approval_rules', 'description_ar' => 'إدارة قواعد الموافقات', 'description_en' => 'Manage approval rules', 'is_parent' => true, 'is_active' => true],
+            ['title' => 'view_my_approvals', 'description_ar' => 'عرض موافقاتي', 'description_en' => 'View my approvals', 'is_parent' => false, 'is_active' => true],
+        ];
+
+        foreach ($permissions as $perm) {
+            $exists = DB::table('permissions')->where('title', $perm['title'])->exists();
+            if (!$exists) {
+                $perm['created_at'] = now();
+                $perm['updated_at'] = now();
+                DB::table('permissions')->insert($perm);
+            }
+        }
+    }
+
+    private function createDepartments(): array
+    {
+        $superAdmin = User::where('admin_group_id', Constants::SUPER_ADMIN_GROUP_ID)->first();
+
+        $departments = [
+            ['code' => 'GEN', 'name' => 'الإدارة العامة', 'name_en' => 'General', 'manager_id' => $superAdmin?->id],
+            ['code' => 'PROC', 'name' => 'المشتريات', 'name_en' => 'Procurement', 'manager_id' => $superAdmin?->id],
+            ['code' => 'FIN', 'name' => 'المالية', 'name_en' => 'Finance', 'manager_id' => $superAdmin?->id],
+            ['code' => 'IT', 'name' => 'تقنية المعلومات', 'name_en' => 'IT', 'manager_id' => $superAdmin?->id],
+        ];
+
+        $created = [];
+        foreach ($departments as $dept) {
+            $created[$dept['code']] = Department::firstOrCreate(['code' => $dept['code']], $dept);
+        }
+
+        return $created;
+    }
+
+    private function createRules(array $departments): void
+    {
+        $rules = [
+            // 0 - 5,000: مدير القسم فقط
+            ['name' => '≤ 5,000 — مدير القسم', 'min_amount' => 0, 'max_amount' => 5000, 'step' => 1, 'approver_type' => 'requester_dept_manager'],
+
+            // 5,001 - 25,000: مدير القسم + المشتريات
+            ['name' => '5,001 - 25,000 — مدير القسم', 'min_amount' => 5000.01, 'max_amount' => 25000, 'step' => 1, 'approver_type' => 'requester_dept_manager'],
+            ['name' => '5,001 - 25,000 — المشتريات', 'min_amount' => 5000.01, 'max_amount' => 25000, 'step' => 2, 'approver_type' => 'specific_dept_manager', 'approver_department_id' => $departments['PROC']->id],
+
+            // 25,001 - 100,000: مدير + مشتريات + مالية
+            ['name' => '25,001 - 100,000 — مدير القسم', 'min_amount' => 25000.01, 'max_amount' => 100000, 'step' => 1, 'approver_type' => 'requester_dept_manager'],
+            ['name' => '25,001 - 100,000 — المشتريات', 'min_amount' => 25000.01, 'max_amount' => 100000, 'step' => 2, 'approver_type' => 'specific_dept_manager', 'approver_department_id' => $departments['PROC']->id],
+            ['name' => '25,001 - 100,000 — المالية', 'min_amount' => 25000.01, 'max_amount' => 100000, 'step' => 3, 'approver_type' => 'specific_dept_manager', 'approver_department_id' => $departments['FIN']->id],
+
+            // > 100,000: مدير + مشتريات + مالية + إدارة عامة
+            ['name' => '> 100,000 — مدير القسم', 'min_amount' => 100000.01, 'max_amount' => null, 'step' => 1, 'approver_type' => 'requester_dept_manager'],
+            ['name' => '> 100,000 — المشتريات', 'min_amount' => 100000.01, 'max_amount' => null, 'step' => 2, 'approver_type' => 'specific_dept_manager', 'approver_department_id' => $departments['PROC']->id],
+            ['name' => '> 100,000 — المالية', 'min_amount' => 100000.01, 'max_amount' => null, 'step' => 3, 'approver_type' => 'specific_dept_manager', 'approver_department_id' => $departments['FIN']->id],
+            ['name' => '> 100,000 — الإدارة العامة', 'min_amount' => 100000.01, 'max_amount' => null, 'step' => 4, 'approver_type' => 'specific_dept_manager', 'approver_department_id' => $departments['GEN']->id],
+        ];
+
+        foreach ($rules as $rule) {
+            ApprovalRule::firstOrCreate(['name' => $rule['name']], array_merge($rule, [
+                'requester_department_id' => null, // كل الأقسام
+                'is_active' => true,
+            ]));
+        }
+    }
+
+    private function linkSuperAdmin(array $departments): void
+    {
+        $superAdmin = User::where('admin_group_id', Constants::SUPER_ADMIN_GROUP_ID)->first();
+        if (!$superAdmin) return;
+
+        foreach ($departments as $dept) {
+            $superAdmin->departments()->syncWithoutDetaching([
+                $dept->id => ['is_primary' => $dept->code === 'GEN'],
+            ]);
+        }
+    }
+}
